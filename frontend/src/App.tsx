@@ -5,8 +5,10 @@ import { BrowserProvider } from 'ethers'
 import Navbar from './components/Navbar'
 import Hero from './components/Hero'
 import FeaturedProjects from './components/FeaturedProjects'
+import CreateProject from './components/CreateProject'
 import BuyToken from './components/BuyToken'
 import Dashboard from './components/Dashboard'
+import MyProjects from './components/MyProjects'
 import TransactionHistory from './components/TransactionHistory'
 
 // Wallet Services
@@ -28,6 +30,14 @@ import {
 
 import type { PurchaseTransaction } from './services/blockchain'
 
+// Crowdfunding Services
+import {
+  createProject,
+  fundProject,
+  claimFunds,
+  refund
+} from './services/crowdfunding'
+
 function App() {
 
   // Wallet States
@@ -36,6 +46,10 @@ function App() {
   const [ethBalance, setEthBalance] = useState<string | null>(null)
   const [stcBalance, setStcBalance] = useState<string | null>(null)
   const [wrongNetwork, setWrongNetwork] = useState(false)
+
+  // Crowdfunding States
+
+  const [projectsVersion, setProjectsVersion] = useState(0)
 
   // ICO States
 
@@ -134,6 +148,8 @@ function App() {
 
       setHistoryVersion(previous => previous + 1)
 
+      setProjectsVersion(previous => previous + 1)
+
     } catch (err) {
 
       if (session === sessionRef.current) {
@@ -190,6 +206,7 @@ function App() {
       }
 
     }
+
   }
 
   // Disconnect Wallet
@@ -206,6 +223,7 @@ function App() {
 
     setLoading(false)
     setError('')
+
   }
 
   // Switch to Sepolia
@@ -236,6 +254,7 @@ function App() {
       }
 
     }
+
   }
 
   // Auto Reconnect and Wallet Events
@@ -304,6 +323,165 @@ function App() {
     }
 
     return hash
+
+  }
+
+  // Create Crowdfunding Project
+
+  async function handleCreateProject(
+    title: string,
+    description: string,
+    goal: string,
+    duration: number
+  ) {
+
+    if (!address || !window.ethereum || wrongNetwork) {
+      throw new Error('Connect your wallet on Sepolia.')
+    }
+
+    const session = sessionRef.current
+
+    setError('')
+
+    const provider = new BrowserProvider(window.ethereum)
+
+    const hash = await createProject(
+      provider,
+      address,
+      title,
+      description,
+      goal,
+      duration
+    )
+
+    // Refresh projects automatically
+
+    setProjectsVersion(previous => previous + 1)
+
+    if (session !== sessionRef.current) {
+      return hash
+    }
+
+    // Refresh wallet balance
+
+    try {
+
+      const balances = await getWalletBalances(
+        provider,
+        address
+      )
+
+      if (session === sessionRef.current) {
+
+        setEthBalance(balances.ethBalance)
+        setStcBalance(balances.stcBalance)
+
+      }
+
+    } catch {
+
+      if (session === sessionRef.current) {
+        setError('Project created, but balance refresh failed.')
+      }
+
+    }
+
+    return hash
+
+  }
+
+  // Fund Crowdfunding Project
+
+  async function handleFundProject(
+    projectId: number,
+    amount: string
+  ) {
+    if (!address || !window.ethereum || wrongNetwork) {
+      throw new Error('Connect your wallet on Sepolia.')
+    }
+
+    const session = sessionRef.current
+    setError('')
+
+    const provider = new BrowserProvider(window.ethereum)
+
+    const hash = await fundProject(
+      provider,
+      address,
+      projectId,
+      amount
+    )
+
+    // Refresh project funding progress
+    setProjectsVersion(previous => previous + 1)
+
+    if (session !== sessionRef.current) {
+      return hash
+    }
+
+    // Refresh wallet balance
+    try {
+      const balances = await getWalletBalances(provider, address)
+
+      if (session === sessionRef.current) {
+        setEthBalance(balances.ethBalance)
+        setStcBalance(balances.stcBalance)
+      }
+    } catch {
+      if (session === sessionRef.current) {
+        setError('Funding confirmed, but balance refresh failed.')
+      }
+    }
+
+    return hash
+  }
+
+  // Claim or refund project funds
+
+  async function handleProjectAction(
+    projectId: number,
+    action: 'claim' | 'refund'
+  ): Promise<string> {
+    if (!address || !window.ethereum || wrongNetwork) {
+      throw new Error('Connect your wallet on Sepolia.')
+    }
+
+    const session = sessionRef.current
+    setError('')
+
+    const provider = new BrowserProvider(window.ethereum)
+
+    const hash = action === 'claim'
+      ? await claimFunds(provider, address, projectId)
+      : await refund(provider, address, projectId)
+
+    // Refresh projects and the connected wallet after confirmation.
+    setProjectsVersion(previous => previous + 1)
+
+    if (session !== sessionRef.current) return hash
+
+    try {
+      const balances = await getWalletBalances(provider, address)
+
+      if (session === sessionRef.current) {
+        setEthBalance(balances.ethBalance)
+        setStcBalance(balances.stcBalance)
+      }
+    } catch {
+      if (session === sessionRef.current) {
+        setError('Transaction confirmed, but balance refresh failed.')
+      }
+    }
+
+    return hash
+  }
+
+  function handleClaimFunds(projectId: number) {
+    return handleProjectAction(projectId, 'claim')
+  }
+
+  function handleRefund(projectId: number) {
+    return handleProjectAction(projectId, 'refund')
   }
 
   // Load Transaction History
@@ -334,7 +512,9 @@ function App() {
         )
 
         if (!cancelled && session === sessionRef.current) {
+
           setTransactions(history)
+
         }
 
       } catch (err) {
@@ -352,10 +532,13 @@ function App() {
       } finally {
 
         if (!cancelled && session === sessionRef.current) {
+
           setHistoryLoading(false)
+
         }
 
       }
+
     }
 
     void loadHistory()
@@ -386,7 +569,20 @@ function App() {
 
         <Hero stats={icoStats} />
 
-        <FeaturedProjects />
+        <FeaturedProjects
+          key={`projects-${address}`}
+          address={address}
+          refreshVersion={projectsVersion}
+          onFund={handleFundProject}
+          onClaim={handleClaimFunds}
+          onRefund={handleRefund}
+        />
+
+        <CreateProject
+          key={`create-${address}`}
+          address={address}
+          onCreate={handleCreateProject}
+        />
 
         <BuyToken
           address={address}
@@ -399,6 +595,12 @@ function App() {
           address={address}
           ethBalance={ethBalance}
           stcBalance={stcBalance}
+        />
+
+        <MyProjects
+          key={`my-projects-${address}`}
+          address={address}
+          refreshVersion={projectsVersion}
         />
 
         <div className="max-w-7xl mx-auto px-6 pb-20">
@@ -415,7 +617,9 @@ function App() {
       </main>
 
     </div>
+
   )
+
 }
 
 export default App
