@@ -12,8 +12,9 @@ const ICO_ADDRESS =
   '0x8Dca5DA6E3EF7f11a05FF4b5E720280a5c52d486'
 
 const TOKEN_ABI = [
-  'function balanceOf(address account) view returns (uint256)',
-  'function totalSupply() view returns (uint256)'
+  "function balanceOf(address account) view returns (uint256)",
+  "function totalSupply() view returns (uint256)",
+  "event Transfer(address indexed from, address indexed to, uint256 value)"
 ]
 
 const ICO_ABI = [
@@ -153,4 +154,112 @@ export async function buySTC(
   }
 
   return receipt.hash
+}
+//History transuctions
+const DEPLOYMENT_BLOCK = 12324287
+
+export type PurchaseTransaction = {
+  hash: string
+  date: string
+  amount: string
+  cost: string
+  status: string
+}
+
+export async function getTransactionHistory(
+  provider: BrowserProvider,
+  address: string
+): Promise<PurchaseTransaction[]> {
+
+  const network = await provider.getNetwork()
+
+  if (network.chainId !== 11155111n) {
+    throw new Error("Please switch to Sepolia.")
+  }
+
+  const token = new Contract(
+    TOKEN_ADDRESS,
+    TOKEN_ABI,
+    provider
+  )
+
+  const ico = new Contract(
+    ICO_ADDRESS,
+    ICO_ABI,
+    provider
+  )
+
+  const filter = token.filters.Transfer(
+    ICO_ADDRESS,
+    address
+  )
+
+  const latestBlock = await provider.getBlockNumber()
+
+  const history: PurchaseTransaction[] = []
+
+  const CHUNK_SIZE = 1000
+
+  for (
+    let start = DEPLOYMENT_BLOCK;
+    start <= latestBlock;
+    start += CHUNK_SIZE
+  ) {
+
+    const end = Math.min(
+      start + CHUNK_SIZE - 1,
+      latestBlock
+    )
+
+    const events = await token.queryFilter(
+      filter,
+      start,
+      end
+    )
+
+    for (const event of events) {
+
+      if (!('args' in event)) continue
+
+      const tx = await provider.getTransaction(
+        event.transactionHash
+      )
+
+      if (!tx) continue
+
+      if (
+        tx.to?.toLowerCase() !== ICO_ADDRESS.toLowerCase() ||
+        tx.from.toLowerCase() !== address.toLowerCase()
+      ) continue
+
+      const decoded = ico.interface.parseTransaction({
+        data: tx.data,
+        value: tx.value
+      })
+
+      if (decoded?.name !== 'buyTokens') continue
+
+      const block = await provider.getBlock(event.blockNumber)
+
+      if (!block) continue
+
+      history.push({
+
+        hash: event.transactionHash,
+
+        date: new Date(
+          block.timestamp * 1000
+        ).toISOString(),
+
+        amount: formatUnits(event.args[2], 18),
+
+        cost: formatEther(tx.value),
+
+        status: 'Success'
+
+      })
+    }
+  }
+
+  return history.reverse()
 }

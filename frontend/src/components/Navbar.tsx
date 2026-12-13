@@ -1,23 +1,34 @@
-import { Rocket, Wallet } from 'lucide-react'
+import {
+  Rocket,
+  Wallet,
+  LogOut,
+  RefreshCw
+} from 'lucide-react'
 
 type NavbarProps = {
   address: string
   loading: boolean
   error: string
+  wrongNetwork: boolean
   onConnect: () => void
+  onDisconnect: () => void
+  onSwitchNetwork: () => void
 }
 
 function Navbar({
   address,
   loading,
   error,
-  onConnect
+  wrongNetwork,
+  onConnect,
+  onDisconnect,
+  onSwitchNetwork
 }: NavbarProps) {
 
   return (
     <header className="bg-white border-b border-slate-200">
 
-      <nav className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between">
+      <nav className="max-w-7xl mx-auto px-6 min-h-20 py-4 flex items-center justify-between gap-4 flex-wrap">
 
         {/* Logo */}
 
@@ -55,30 +66,76 @@ function Navbar({
 
         </div>
 
-        {/* Wallet Button */}
+        {/* Wallet Management */}
 
-        <button
-          onClick={onConnect}
-          disabled={loading}
-          className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-5 py-3 rounded-xl font-medium transition disabled:opacity-70"
-        >
+        <div className="flex items-center gap-2">
 
-          <Wallet size={19} />
+          {wrongNetwork ? (
 
-          {loading
-            ? 'Connecting...'
-            : address
-              ? `${address.slice(0, 6)}...${address.slice(-4)}`
-              : 'Connect Wallet'}
+            <button
+              onClick={onSwitchNetwork}
+              disabled={loading}
+              className="flex items-center gap-2 bg-amber-500 hover:bg-amber-600 text-white px-4 py-3 rounded-xl font-medium disabled:opacity-60"
+            >
+              <RefreshCw size={18} />
 
-        </button>
+              {loading
+                ? 'Switching...'
+                : 'Switch to Sepolia'}
+
+            </button>
+
+          ) : address ? (
+
+            <div className="flex items-center gap-2 bg-blue-600 text-white px-5 py-3 rounded-xl font-medium">
+
+              <Wallet size={19} />
+
+              {address.slice(0, 6)}...{address.slice(-4)}
+
+            </div>
+
+          ) : (
+
+            <button
+              onClick={onConnect}
+              disabled={loading}
+              className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-5 py-3 rounded-xl font-medium disabled:opacity-70"
+            >
+
+              <Wallet size={19} />
+
+              {loading ? 'Connecting...' : 'Connect Wallet'}
+
+            </button>
+
+          )}
+
+          {(address || wrongNetwork) && (
+
+            <button
+              onClick={onDisconnect}
+              title="Disconnect Wallet"
+              aria-label="Disconnect Wallet"
+              className="bg-red-50 hover:bg-red-100 text-red-600 p-3 rounded-xl transition"
+            >
+
+              <LogOut size={20} />
+
+            </button>
+
+          )}
+
+        </div>
 
       </nav>
 
       {error && (
+
         <p className="text-center text-red-600 text-sm pb-3">
           {error}
         </p>
+
       )}
 
     </header>
