@@ -17,6 +17,21 @@ contract StudentICO {
         address _tokenAddress,
         uint256 _tokenPrice
     ) {
+        require(
+            _tokenAddress != address(0),
+            "Invalid token address"
+        );
+
+        require(
+            _tokenAddress.code.length > 0,
+            "Token must be a contract"
+        );
+
+        require(
+            _tokenPrice > 0,
+            "Invalid token price"
+        );
+
         token = IERC20(_tokenAddress);
         tokenPrice = _tokenPrice;
         owner = msg.sender;
@@ -24,26 +39,34 @@ contract StudentICO {
 
     function buyTokens(uint256 _amount) public payable {
 
-    uint256 cost = _amount * tokenPrice;
+        require(
+            _amount > 0,
+            "Amount must be greater than zero"
+        );
 
-    require(msg.value >= cost, "Not enough ETH");
+        uint256 cost = _amount * tokenPrice;
 
-    uint256 tokenAmount = _amount * 10 ** 18;
+        require(
+            msg.value == cost,
+            "Incorrect ETH amount"
+        );
 
-    require(
-        token.balanceOf(address(this)) >= tokenAmount,
-        "Not enough tokens in ICO"
-    );
+        uint256 tokenAmount = _amount * 10 ** 18;
 
-    tokensSold += _amount;
+        require(
+            token.balanceOf(address(this)) >= tokenAmount,
+            "Not enough tokens in ICO"
+        );
 
-    bool success = token.transfer(
-        msg.sender,
-        tokenAmount
-    );
+        tokensSold += _amount;
 
-    require(success, "Token transfer failed");
-}
+        bool success = token.transfer(
+            msg.sender,
+            tokenAmount
+        );
+
+        require(success, "Token transfer failed");
+    }
 
     function withdraw() public {
 
@@ -53,9 +76,9 @@ contract StudentICO {
         );
 
         (bool success, ) = payable(owner).call{
-    value: address(this).balance
-}("");
+            value: address(this).balance
+        }("");
 
-require(success, "ETH transfer failed");
+        require(success, "ETH transfer failed");
     }
 }
