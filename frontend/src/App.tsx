@@ -5,7 +5,11 @@ import { BrowserProvider } from 'ethers'
 import Navbar from './components/Navbar'
 import Hero from './components/Hero'
 import FeaturedProjects from './components/FeaturedProjects'
-import CreateProject from './components/CreateProject'
+import MilestoneBuilder from './components/MilestoneBuilder'
+import ProjectAssistant from './components/ProjectAssistant'
+import MilestoneProjects from './components/MilestoneProjects'
+import { createV2Project, fundV2Project } from './services/crowdfundingV2'
+import type { MilestoneInput } from './services/crowdfundingV2'
 import BuyToken from './components/BuyToken'
 import Dashboard from './components/Dashboard'
 import MyProjects from './components/MyProjects'
@@ -32,7 +36,6 @@ import type { PurchaseTransaction } from './services/blockchain'
 
 // Crowdfunding Services
 import {
-  createProject,
   fundProject,
   claimFunds,
   refund
@@ -326,68 +329,78 @@ function App() {
 
   }
 
-  // Create Crowdfunding Project
-
-  async function handleCreateProject(
-    title: string,
-    description: string,
-    goal: string,
-    duration: number
+  // Create a V2 project with a milestone plan
+  async function handleCreateV2Project(
+    title: string, description: string, goal: string,
+    durationDays: number, plan: MilestoneInput[]
   ) {
-
     if (!address || !window.ethereum || wrongNetwork) {
       throw new Error('Connect your wallet on Sepolia.')
     }
-
     const session = sessionRef.current
-
-    setError('')
-
     const provider = new BrowserProvider(window.ethereum)
-
-    const hash = await createProject(
-      provider,
-      address,
-      title,
-      description,
-      goal,
-      duration
-    )
-
-    // Refresh projects automatically
-
-    setProjectsVersion(previous => previous + 1)
-
-    if (session !== sessionRef.current) {
-      return hash
+    const hash = await createV2Project(provider, address, title, description, goal, durationDays, plan)
+    if (session === sessionRef.current) {
+      setProjectsVersion(previous => previous + 1)
+      try {
+        const balances = await getWalletBalances(provider, address)
+        if (session === sessionRef.current) {
+          setEthBalance(balances.ethBalance)
+          setStcBalance(balances.stcBalance)
+        }
+      } catch {
+        if (session === sessionRef.current) setError('V2 project created, but balance refresh failed.')
+      }
     }
+    return hash
+  }
 
-    // Refresh wallet balance
+  // Fund a V2 project without changing the V1 funding flow.
+  async function handleFundV2Project(projectId: bigint, amount: string) {
+    if (!address || !window.ethereum || wrongNetwork) {
+      throw new Error('Connect your wallet on Sepolia.')
+    }
+    const session = sessionRef.current
+    const provider = new BrowserProvider(window.ethereum)
+    const hash = await fundV2Project(provider, address, projectId, amount)
+    if (session === sessionRef.current) {
+      setProjectsVersion(previous => previous + 1)
+      try {
+        const balances = await getWalletBalances(provider, address)
+        if (session === sessionRef.current) {
+          setEthBalance(balances.ethBalance)
+          setStcBalance(balances.stcBalance)
+        }
+      } catch {
+        if (session === sessionRef.current) setError('V2 funding confirmed, but balance refresh failed.')
+      }
+    }
+    return hash
+  }
 
+  // Refresh the connected wallet after confirmed V2 milestone transactions.
+  // Never report a confirmed transaction as failed just because a read failed.
+  async function refreshV2WalletBalances() {
+    const session = sessionRef.current
+    if (disconnectedRef.current || !address || wrongNetwork) return
+    // Refresh the unified project dashboard as well as wallet balances.
+    setProjectsVersion(previous => previous + 1)
     try {
-
-      const balances = await getWalletBalances(
-        provider,
-        address
-      )
-
+      const wallet = await getConnectedWallet()
+      if (session !== sessionRef.current || !wallet ||
+          wallet.address.toLowerCase() !== address.toLowerCase()) return
+      const network = await wallet.provider.getNetwork()
+      if (session !== sessionRef.current || network.chainId !== SEPOLIA_CHAIN_ID) return
+      const balances = await getWalletBalances(wallet.provider, wallet.address)
       if (session === sessionRef.current) {
-
         setEthBalance(balances.ethBalance)
         setStcBalance(balances.stcBalance)
-
       }
-
     } catch {
-
       if (session === sessionRef.current) {
-        setError('Project created, but balance refresh failed.')
+        setError('V2 transaction confirmed, but balance refresh failed. Reconnect to refresh.')
       }
-
     }
-
-    return hash
-
   }
 
   // Fund Crowdfunding Project
@@ -569,20 +582,26 @@ function App() {
 
         <Hero stats={icoStats} />
 
-        <FeaturedProjects
-          key={`projects-${address}`}
-          address={address}
-          refreshVersion={projectsVersion}
-          onFund={handleFundProject}
-          onClaim={handleClaimFunds}
-          onRefund={handleRefund}
-        />
+        {/* Preserve older Navbar/Hero anchors while routing them to V2. */}
+        <div id="projects" className="scroll-mt-24">
+          <MilestoneProjects
+            key={`projects-v2-${address}-${wrongNetwork}`}
+            address={wrongNetwork ? '' : address}
+            refreshVersion={projectsVersion}
+            onFund={handleFundV2Project}
+            onTransactionConfirmed={refreshV2WalletBalances}
+          />
+        </div>
 
-        <CreateProject
-          key={`create-${address}`}
-          address={address}
-          onCreate={handleCreateProject}
-        />
+        <ProjectAssistant />
+
+        <div id="create-project" className="scroll-mt-24">
+          <MilestoneBuilder
+            key={`create-v2-${address}`}
+            address={address}
+            onCreate={handleCreateV2Project}
+          />
+        </div>
 
         <BuyToken
           address={address}
@@ -613,6 +632,15 @@ function App() {
           />
 
         </div>
+
+        <FeaturedProjects
+          key={`legacy-projects-${address}`}
+          address={address}
+          refreshVersion={projectsVersion}
+          onFund={handleFundProject}
+          onClaim={handleClaimFunds}
+          onRefund={handleRefund}
+        />
 
       </main>
 

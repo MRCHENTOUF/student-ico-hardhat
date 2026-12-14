@@ -6,10 +6,9 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
-/// @notice Development scaffold. Intentionally abstract and not deployable.
-/// @dev Voting, cancellation and residual refunds are not implemented yet.
-///      Do not deploy a concrete implementation until those paths are tested.
-abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
+/// @notice Milestone crowdfunding with contribution-weighted voting and refunds.
+/// @dev Deployment candidate; validate directly on a local network before deployment.
+contract StudentCrowdfundingV2 is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     IERC20 public immutable token;
@@ -30,6 +29,9 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
     uint256 public constant BPS_DENOMINATOR = 10_000;
     uint256 public constant MAX_MILESTONES = 20;
     uint256 public constant MAX_PROOF_BYTES = 512;
+    uint256 public constant VOTING_DURATION = 3 days;
+    uint256 public constant QUORUM_BPS = 5_000;
+    uint256 public constant SUBMISSION_DURATION = 14 days;
 
     enum MilestoneStatus {
         Pending,
@@ -53,10 +55,31 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         uint256 submittedAt;
     }
 
+    // One independent voting session per milestone. All weights are STC base units.
+    struct VotingSession {
+        uint256 startsAt;
+        uint256 endsAt;
+        uint256 eligibleWeight;
+        uint256 yesWeight;
+        uint256 noWeight;
+        bool finalized;
+    }
+
     uint256 internal projectCount;
     mapping(uint256 => Project) internal projects;
     mapping(uint256 => Milestone[]) internal milestones;
     mapping(uint256 => mapping(address => uint256)) internal contributions;
+    mapping(uint256 => mapping(uint256 => VotingSession)) internal votingSessions;
+    mapping(uint256 => mapping(uint256 => mapping(address => bool))) internal voted;
+
+    // The first deadline starts at funding close; later deadlines start at release.
+    // Zero means the milestone is not yet eligible for submission.
+    mapping(uint256 => mapping(uint256 => uint256)) internal submissionDeadlines;
+
+    // Rejection or an expired submission cancels the project and freezes its refund pool.
+    mapping(uint256 => bool) public isProjectCancelled;
+    // Total original contribution weight consumed by cancellation refund claims.
+    mapping(uint256 => uint256) public refundedContributionWeight;
 
     event ProjectCreated(
         uint256 indexed projectId,
@@ -78,6 +101,39 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         address indexed creator,
         string proofURI,
         uint256 submittedAt
+    );
+
+    event VotingOpened(
+        uint256 indexed projectId,
+        uint256 indexed milestoneId,
+        uint256 startsAt,
+        uint256 endsAt,
+        uint256 eligibleWeight
+    );
+
+    event VoteCast(
+        uint256 indexed projectId,
+        uint256 indexed milestoneId,
+        address indexed voter,
+        bool support,
+        uint256 weight
+    );
+
+    event VoteFinalized(
+        uint256 indexed projectId,
+        uint256 indexed milestoneId,
+        uint256 yesWeight,
+        uint256 noWeight,
+        uint256 quorumRequired,
+        bool approved
+    );
+
+    event ProjectCancelled(uint256 indexed projectId, uint256 indexed milestoneId);
+
+    event MilestoneTimedOut(
+        uint256 indexed projectId,
+        uint256 indexed milestoneId,
+        uint256 submissionDeadline
     );
 
     event ProjectFunded(
@@ -103,11 +159,11 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
 
     constructor(address tokenAddress) {
         require(tokenAddress != address(0), "Invalid token address");
+        require(tokenAddress.code.length > 0, "Token is not a contract");
         token = IERC20(tokenAddress);
     }
 
     /// @notice Register a project with a fixed milestone allocation.
-    /// @dev This scaffold remains abstract until escrow and voting are implemented.
     /// @param goal Funding goal in the token's smallest units (18 decimals for STC).
     /// @param durationSeconds Funding duration expressed in seconds.
     function createProject(
@@ -139,6 +195,7 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
             refunded: 0
         });
 
+        submissionDeadlines[projectId][1] = deadline + SUBMISSION_DURATION;
         emit ProjectCreated(projectId, msg.sender, goal, deadline);
 
         for (uint256 i = 0; i < plan.length; ++i) {
@@ -170,7 +227,7 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
 
     /// @notice Submit a reference to evidence for the next milestone.
     /// @dev Evidence is not verified by this function. No tokens are released.
-    ///      A later voting and cancellation policy must handle rejected submissions.
+    ///      A rejected vote cancels the project and enables residual refunds.
     function submitMilestone(
         uint256 projectId,
         uint256 milestoneId,
@@ -179,6 +236,7 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         require(projectId > 0 && projectId <= projectCount, "Project not found");
         Project storage project = projects[projectId];
         require(msg.sender == project.creator, "Only project creator");
+        require(!isProjectCancelled[projectId], "Project cancelled");
         require(block.timestamp >= project.deadline, "Funding still active");
         require(project.raised >= project.goal, "Funding goal not reached");
         require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
@@ -187,14 +245,16 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         Milestone storage milestone = milestones[projectId][milestoneId - 1];
         require(milestone.status == MilestoneStatus.Pending, "Milestone not pending");
 
-        // Milestones must be completed in order. A rejected milestone cannot
-        // be skipped; its resolution will be defined in the voting policy.
+        // Milestones must be completed in order. Rejection cancels the project.
         if (milestoneId > 1) {
             require(
                 milestones[projectId][milestoneId - 2].status == MilestoneStatus.Released,
                 "Previous milestone not released"
             );
         }
+
+        uint256 submissionDeadline = submissionDeadlines[projectId][milestoneId];
+        require(submissionDeadline != 0 && block.timestamp < submissionDeadline, "Submission deadline passed");
 
         milestone.proofURI = proofURI;
         milestone.submittedAt = block.timestamp;
@@ -203,6 +263,122 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         emit MilestoneSubmitted(
             projectId, milestoneId, msg.sender, proofURI, milestone.submittedAt
         );
+
+        // Funding is closed, so the eligible voting weight is fixed.
+        // The creator's own contribution is excluded from the quorum denominator.
+        // A zero eligible weight must never produce approval in finalization.
+        uint256 eligibleWeight = project.raised - contributions[projectId][project.creator];
+        uint256 endsAt = block.timestamp + VOTING_DURATION;
+        votingSessions[projectId][milestoneId] = VotingSession({
+            startsAt: block.timestamp,
+            endsAt: endsAt,
+            eligibleWeight: eligibleWeight,
+            yesWeight: 0,
+            noWeight: 0,
+            finalized: false
+        });
+        emit VotingOpened(projectId, milestoneId, block.timestamp, endsAt, eligibleWeight);
+    }
+
+    /// @notice Cancel a successfully funded project if its next milestone was not
+    ///         submitted before the deadline. Anyone can trigger cancellation.
+    /// @dev A timely submitted milestone must instead follow the normal voting path.
+    ///      An approved milestone can be released by anyone, regardless of elapsed time.
+    function cancelExpiredMilestone(uint256 projectId, uint256 milestoneId) external {
+        require(projectId > 0 && projectId <= projectCount, "Project not found");
+        Project storage project = projects[projectId];
+        require(!isProjectCancelled[projectId], "Project cancelled");
+        require(block.timestamp >= project.deadline, "Funding still active");
+        require(project.raised >= project.goal, "Funding goal not reached");
+        require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
+        Milestone storage milestone = milestones[projectId][milestoneId - 1];
+        require(milestone.status == MilestoneStatus.Pending, "Milestone not pending");
+        if (milestoneId > 1) {
+            require(milestones[projectId][milestoneId - 2].status == MilestoneStatus.Released,
+                "Previous milestone not released");
+        }
+        uint256 submissionDeadline = submissionDeadlines[projectId][milestoneId];
+        require(submissionDeadline != 0 && block.timestamp >= submissionDeadline, "Submission still active");
+        milestone.status = MilestoneStatus.Rejected;
+        isProjectCancelled[projectId] = true;
+        emit MilestoneTimedOut(projectId, milestoneId, submissionDeadline);
+        emit ProjectCancelled(projectId, milestoneId);
+    }
+
+    /// @notice Scheduled proof deadline, or zero if a later milestone is not yet active.
+    /// @dev Historical deadlines remain readable after submission, release or cancellation.
+    function getSubmissionDeadline(uint256 projectId, uint256 milestoneId) external view returns (uint256) {
+        require(projectId > 0 && projectId <= projectCount, "Project not found");
+        require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
+        return submissionDeadlines[projectId][milestoneId];
+    }
+
+    /// @notice Cast one contribution-weighted vote during an open voting session.
+    /// @dev The funding window has ended, so contribution weights cannot increase.
+    ///      Casting does not approve a milestone or move any tokens.
+    function castVote(uint256 projectId, uint256 milestoneId, bool support) external {
+        require(projectId > 0 && projectId <= projectCount, "Project not found");
+        Project storage project = projects[projectId];
+        require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
+        require(msg.sender != project.creator, "Creator cannot vote");
+        require(!isProjectCancelled[projectId], "Project cancelled");
+
+        Milestone storage milestone = milestones[projectId][milestoneId - 1];
+        require(milestone.status == MilestoneStatus.Submitted, "Milestone not submitted");
+        VotingSession storage session = votingSessions[projectId][milestoneId];
+        require(session.endsAt != 0 && block.timestamp >= session.startsAt, "Voting not open");
+        require(!session.finalized, "Voting finalized");
+        require(block.timestamp < session.endsAt, "Voting closed");
+        require(!voted[projectId][milestoneId][msg.sender], "Already voted");
+
+        uint256 weight = contributions[projectId][msg.sender];
+        require(weight > 0, "No contribution");
+        voted[projectId][milestoneId][msg.sender] = true;
+
+        if (support) {
+            session.yesWeight += weight;
+        } else {
+            session.noWeight += weight;
+        }
+        emit VoteCast(projectId, milestoneId, msg.sender, support, weight);
+    }
+
+    /// @notice Resolve a vote after its full voting period. Anyone may finalize.
+    /// @dev Quorum is based on eligible contributions (excluding the creator).
+    ///      A tie, zero eligible weight, or insufficient participation rejects.
+    ///      No tokens move here: approved milestones require a separate release.
+    function finalizeVote(uint256 projectId, uint256 milestoneId) external {
+        require(projectId > 0 && projectId <= projectCount, "Project not found");
+        require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
+
+        VotingSession storage session = votingSessions[projectId][milestoneId];
+        require(session.endsAt != 0, "Voting not open");
+        require(!session.finalized, "Voting finalized");
+        require(!isProjectCancelled[projectId], "Project cancelled");
+        Milestone storage milestone = milestones[projectId][milestoneId - 1];
+        require(milestone.status == MilestoneStatus.Submitted, "Milestone not submitted");
+        require(block.timestamp >= session.endsAt, "Voting still active");
+
+        uint256 participation = session.yesWeight + session.noWeight;
+        // Round up to require at least 50%, even with an odd number of base units.
+        uint256 quorumRequired = Math.mulDiv(
+            session.eligibleWeight, QUORUM_BPS, BPS_DENOMINATOR, Math.Rounding.Ceil
+        );
+        bool approved = session.eligibleWeight > 0
+            && participation >= quorumRequired
+            && session.yesWeight > session.noWeight;
+
+        session.finalized = true;
+        milestone.status = approved ? MilestoneStatus.Approved : MilestoneStatus.Rejected;
+        if (!approved) {
+            isProjectCancelled[projectId] = true;
+        }
+        emit VoteFinalized(
+            projectId, milestoneId, session.yesWeight, session.noWeight, quorumRequired, approved
+        );
+        if (!approved) {
+            emit ProjectCancelled(projectId, milestoneId);
+        }
     }
 
     /// @notice Contribute STC while the funding window is open.
@@ -226,13 +402,14 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
     }
 
     /// @notice Release only an approved milestone, always to the project creator.
-    /// @dev Anyone can trigger an approved payout. No approval path exists yet;
-    ///      the future voting logic must be the only way to set Approved.
+    /// @dev Anyone can trigger an approved payout. In the production contract,
+    ///      finalizeVote is the only path to Approved; the test harness is local only.
     function releaseMilestone(uint256 projectId, uint256 milestoneId) external nonReentrant {
         require(projectId > 0 && projectId <= projectCount, "Project not found");
         Project storage project = projects[projectId];
         require(block.timestamp >= project.deadline, "Funding still active");
         require(project.raised >= project.goal, "Funding goal not reached");
+        require(!isProjectCancelled[projectId], "Project cancelled");
         require(project.refunded == 0, "Project already refunded");
         require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
 
@@ -256,6 +433,9 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         // Update before transferring; prevents duplicate milestone releases.
         milestone.status = MilestoneStatus.Released;
         project.released = cumulativeAmount;
+        if (milestoneId < milestones[projectId].length) {
+            submissionDeadlines[projectId][milestoneId + 1] = block.timestamp + SUBMISSION_DURATION;
+        }
         if (amount > 0) {
             token.safeTransfer(project.creator, amount);
         }
@@ -263,26 +443,67 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         emit MilestoneReleased(projectId, milestoneId, project.creator, amount, project.released);
     }
 
-    /// @notice Recover one's contribution if the funding goal was not reached.
-    /// @dev Pull refund; no iteration over contributors. Cancellation refunds
-    ///      for successfully funded projects are reserved for the voting phase.
+    /// @notice Recover the original contribution after failed funding, or a
+    ///         proportional share of unreleased funds after project cancellation.
+    /// @dev Pull refunds. Each contribution is consumed once, including zero-value
+    ///      rounded refunds. No iteration or third-party claim is required.
     function refund(uint256 projectId) external nonReentrant {
         require(projectId > 0 && projectId <= projectCount, "Project not found");
         Project storage project = projects[projectId];
         require(block.timestamp >= project.deadline, "Funding still active");
-        require(project.raised < project.goal, "Funding successful");
+        bool cancelled = isProjectCancelled[projectId];
+        require(project.raised < project.goal || cancelled, "Funding successful");
 
-        uint256 amount = contributions[projectId][msg.sender];
-        require(amount > 0, "No contribution to refund");
+        uint256 weight = contributions[projectId][msg.sender];
+        require(weight > 0, "No contribution to refund");
+        uint256 amount = weight;
+        if (cancelled) {
+            amount = _cancelledRefundAmount(projectId, project, weight);
+            refundedContributionWeight[projectId] += weight;
+        }
 
+        // Effects before interactions. Historical raised and released are unchanged.
         contributions[projectId][msg.sender] = 0;
         project.refunded += amount;
-        token.safeTransfer(msg.sender, amount);
-
+        if (amount > 0) {
+            token.safeTransfer(msg.sender, amount);
+        }
         emit ContributionRefunded(projectId, msg.sender, amount);
     }
 
-    /// @notice Current recorded contribution (zero after a failed-project refund).
+    /// @dev Cumulative floor allocation. Every claim receives either floor or ceil
+    ///      of its exact proportional share (difference at most one base unit).
+    ///      When every contributor claims, the entire frozen pool is distributed.
+    ///      Claim order can affect rounding by one base unit, not the pool total.
+    function _cancelledRefundAmount(
+        uint256 projectId,
+        Project storage project,
+        uint256 weight
+    ) internal view returns (uint256) {
+        uint256 pool = project.raised - project.released;
+        uint256 cumulativeWeight = refundedContributionWeight[projectId] + weight;
+        uint256 cumulativeAmount = Math.mulDiv(pool, cumulativeWeight, project.raised);
+        return cumulativeAmount - project.refunded;
+    }
+
+    /// @notice Preview the refund at current state. A cancellation refund may
+    ///         change by one base unit if another contributor claims first.
+    /// @dev A zero preview may still be a valid cancellation claim due to rounding.
+    function getRefundableAmount(uint256 projectId, address contributor)
+        external view returns (uint256)
+    {
+        require(projectId > 0 && projectId <= projectCount, "Project not found");
+        Project storage project = projects[projectId];
+        uint256 weight = contributions[projectId][contributor];
+        if (block.timestamp < project.deadline || weight == 0) return 0;
+        if (isProjectCancelled[projectId]) {
+            return _cancelledRefundAmount(projectId, project, weight);
+        }
+        if (project.raised < project.goal) return weight;
+        return 0;
+    }
+
+    /// @notice Current recorded contribution (zero after claiming either refund).
     function getContribution(uint256 projectId, address contributor) external view returns (uint256) {
         require(projectId > 0 && projectId <= projectCount, "Project not found");
         return contributions[projectId][contributor];
@@ -293,6 +514,24 @@ abstract contract StudentCrowdfundingV2 is ReentrancyGuard {
         require(projectId > 0 && projectId <= projectCount, "Project not found");
         Project storage project = projects[projectId];
         return project.raised - project.released - project.refunded;
+    }
+
+    /// @notice Read voting data. Before submission, the session fields are zero.
+    function getVotingSession(uint256 projectId, uint256 milestoneId)
+        external view returns (VotingSession memory)
+    {
+        require(projectId > 0 && projectId <= projectCount, "Project not found");
+        require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
+        return votingSessions[projectId][milestoneId];
+    }
+
+    /// @notice Whether this address has cast a vote for this milestone.
+    function hasVoted(uint256 projectId, uint256 milestoneId, address voter)
+        external view returns (bool)
+    {
+        require(projectId > 0 && projectId <= projectCount, "Project not found");
+        require(milestoneId > 0 && milestoneId <= milestones[projectId].length, "Milestone not found");
+        return voted[projectId][milestoneId][voter];
     }
 
     function getMilestoneCount(uint256 projectId) external view returns (uint256) {

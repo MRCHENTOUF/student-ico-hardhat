@@ -30,10 +30,10 @@ jobs:
         run: npm ci
 
       - name: Compile smart contracts
-        run: npx hardhat compile
+        run: npx hardhat compile --build-profile production
 
       - name: Run automated tests
-        run: npx hardhat test
+        run: npx hardhat test --build-profile production
 
   frontend:
     name: Frontend Validation
